@@ -15,6 +15,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      release:
+        description: Publish a release for the version in Cargo.toml
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,9 +55,15 @@ jobs:
             dist/*.exe
             dist/*.exe.sha256
 
+  # A release made on GitHub gets the installer attached. A push to main whose
+  # commit message has [release] in it, or a manual run with "release"
+  # ticked, publishes v<version from Cargo.toml> itself (as in Rivy's apk.yml).
   release:
     needs: build
-    if: ${{ github.event_name == 'release' }}
+    if: >-
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.release) ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[release]'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -62,9 +73,30 @@ jobs:
           name: rustcord-windows-x86_64
           path: dist
 
-      - name: Attach to the release
+      - name: Publish or attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" dist/*.exe dist/*.exe.sha256 --clobber
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            gh release upload "$RELEASE_TAG" dist/*.exe dist/*.exe.sha256 --clobber
+            exit 0
+          fi
+          version=$(ls dist/RustCordSetup-*.exe | sed -E 's#.*RustCordSetup-(.*)\.exe#\1#')
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.exe dist/*.exe.sha256 --clobber
+            exit 0
+          fi
+          cat > notes.md <<EOF
+          RustCord $version, built from this fork's own source on GitHub Actions (run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+
+          Upstream changes: https://github.com/VRonGitHub/RustCord/releases/tag/$tag
+
+          **Windows 10/11:** download \`RustCordSetup-$version.exe\`. It isn't code-signed, so SmartScreen may warn: choose More info, then Run anyway. Check the download against its \`.sha256\` file.
+
+          > RustCord is unofficial and not made or endorsed by Discord. Third-party clients are against Discord's Terms of Service and could get an account flagged. Use it at your own risk.
+          EOF
+          gh release create "$tag" dist/*.exe dist/*.exe.sha256 \
+            --target "$GITHUB_SHA" --title "RustCord $version" --notes-file notes.md --latest
